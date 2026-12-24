@@ -58,3 +58,7 @@ details#adv details{margin-top:8px}
 #modeHint{font-size:13px;color:var(--ink);font-weight:600}
 .logo{width:40px!important;height:40px!important}h1{font-size:17px}
 #update{margin:10px 12px 0}#update .row{margin-top:8px}#update button{background:#fff;color:var(--ink)}
+[hidden]{display:none!important}
+.line{display:flex;gap:9px;padding:8px 0;border-top:1px solid #eef0f6;cursor:pointer}.line input{flex:none;width:17px;height:17px;margin:1px 0 0;accent-color:var(--brand)}.line.all{font-weight:600;border-top:0}
+#cases{max-height:300px;overflow:auto;margin:6px 0 10px}#running p{margin:4px 0 10px}
+.big:disabled{background:#c3c9da;box-shadow:none;opacity:1}.big:disabled:hover{filter:none;box-shadow:none}

@@ -26,12 +26,15 @@
 <main id="mainUi" hidden>
   <section class="card go">
     <div id="modeHint" class="small"></div>
+    <div id="cases" hidden></div>
     <div class="row">
       <button id="openPortal" class="big" hidden>Open the assessor portal</button>
       <button id="goList" class="big" hidden>Go to my case list</button>
-      <button id="batch" class="big" hidden>▶▶ Check all my cases</button>
+      <button id="batch" class="big" hidden></button>
       <button id="auto" class="big" hidden>▶ Check this case</button>
     </div>
+    <div id="running" hidden><p><b>Working in the background.</b> You can use other tabs. Keep this panel open and leave the portal tab as it is.</p>
+      <div class="row"><button id="showTab">Show the portal tab</button><button id="stop">Stop</button></div></div>
     <p class="small">It reads everything and fills the answers for you. <b>You look it over and press Final Submit yourself</b> - the extension never does that.</p>
   </section>
   <section id="summary" hidden></section>

@@ -49,16 +49,39 @@
   const state = (code) => (ST[code] = ST[code] || { checks: {}, inputs: {}, force: 'auto', remark: null });
 
   // ------------------------------------------------------------------ messaging
+  const HOST = 'https://loginzed.msme.gov.in';
+  let job = null;            // a run in progress: { tabId, name, stop }. It stays on the tab it was started on.
+  const plainSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const sleep = (ms) => (document.hidden ? chrome.runtime.sendMessage({ zaSleep: ms }).catch(() => plainSleep(ms)) : plainSleep(ms));
+  /** The portal tab the assessor is looking at now (in this window). */
+  async function frontTab() {
+    const t = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+    return t && String(t.url || '').startsWith(HOST) ? t : null;
+  }
   async function activeTab() {
-    const tabs = await chrome.tabs.query({ url: 'https://loginzed.msme.gov.in/Assessment/*' });
-    const t = tabs.find((x) => x.active) || tabs[0];
-    if (!t) throw new Error('Open the case page (Assessment) in a tab first.');
-    tabId = t.id; return t.id;
+    const t = await frontTab();
+    if (!t || !/\/Assessment\//i.test(t.url)) throw new Error('Open the case page (Assessment) in a tab first.');
+    return t.id;
   }
   async function send(msg) {
-    const id = tabId || (await activeTab());
-    try { return await chrome.tabs.sendMessage(id, msg); }
-    catch (e) { tabId = null; throw new Error('The page is not ready. Reload the case page once and try again.'); }
+    tabId = job ? job.tabId : await activeTab();
+    if (job && C && /^(fill|openAll|setNot)/.test(msg.action)) msg = Object.assign({ zedId: C.zedId }, msg);
+    try { return await chrome.tabs.sendMessage(tabId, msg); }
+    catch (e) {
+      if (job && !(await chrome.tabs.get(tabId).catch(() => null))) throw new Error('The portal tab was closed, so the work stopped.');
+      throw new Error('The page is not ready. Reload the case page once and try again.');
+    }
+  }
+  /** Runs one job at a time, tied to the tab in front when it was started. Other tabs can be used meanwhile. */
+  async function startJob(fn) {
+    if (job) return;
+    const t = await frontTab();
+    if (!t) return setStatus('Open the portal page first.', true);
+    job = { tabId: t.id, windowId: t.windowId, stop: false };
+    try {
+      await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+      await refreshUi(); await fn();
+    } finally { chrome.tabs.update(t.id, { autoDiscardable: true }).catch(() => {}); job = null; await refreshUi(); }
   }
   const b64ToBytes = (b64) => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; };
 
@@ -77,13 +100,13 @@
   $('#settingsBtn')?.addEventListener('click', openSettings);
 
   // ------------------------------------------------------------------ step 1: the case
-  async function scan() {
-    setStatus('Reading the case…');
+  async function scan(quiet) {
+    if (!quiet) setStatus('Reading the case…');
     const r = await send({ action: 'getCase' });
     if (!r || !r.ok) throw new Error((r && r.error) || 'Could not read the page');
     C = r;
     if (!sheetState.serial) sheetState.serial = '';
-    renderAll(); setStatus(`Read case ${C.zedId}. ${C.requirements.length} clauses, ${C.photos.length} photos.`);
+    if (quiet) return; renderAll(); setStatus(`Read case ${C.zedId}. ${C.requirements.length} clauses, ${C.photos.length} photos.`);
   }
 
   // ------------------------------------------------------------------ step 2: evidence
@@ -301,13 +324,12 @@
 
 
   // ------------------------------------------------------------------ autopilot
-  const REPORT = { done: [], paused: [], flags: [], items: [], accepted: [] };
+  const REPORT = { done: [], paused: [], flags: [], items: [], accepted: [], already: [] };
   /** a borderline item: shown for review with one-tap decisions, unless the assessor's earlier decisions already accept this kind */
   function flag(code, kind, text) {
     if (ZA.learn.autoAccept(LEARN, code, kind)) { REPORT.accepted.push(`${code}: ${text}`); return true; }
     REPORT.flags.push(`${code}: ${text}`); REPORT.items.push({ code, kind, text }); return false;
   }
-  let lastReport = null;
   function imagesFor(code) {
     let list = EV[code] || [];
     if (code === '6.2') list = [...(EV['6.2'] || []), ...(EV['6.3'] || []), ...(EV['7.1'] || [])];
@@ -324,7 +346,7 @@
       for (let p = 1; p <= Math.min(pdf.numPages, 8); p++) {
         const page = await pdf.getPage(p), vp = page.getViewport({ scale: 1.6 });
         const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
-        await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
+        await page.render({ canvasContext: cv.getContext('2d'), viewport: vp, intent: 'print' }).promise;   // 'print' keeps drawing even when Chrome is minimised
         out.push({ code: j.code, label: `${j.label} p${p}`, b64: smallJpeg(cv) });
       }
     } else {
@@ -352,157 +374,227 @@
       rs.length ? h('button', { onclick: () => { LEARN = ZA.learn.blank(); saveLearn(); renderLearned(); } }, 'Forget everything') : null);
   }
 
-  async function autopilot() {
-    if (!S.apiKey) { setStatus('Please finish the set-up first (paste your AI key).', true); return openSettings(); }
-    $('#auto').disabled = true; REPORT.done = []; REPORT.paused = []; REPORT.flags = []; REPORT.items = []; REPORT.accepted = [];
+  const checkStop = () => { if (job && job.stop) throw Object.assign(new Error('Stopped by you.'), { stopped: true }); };
+  /** Waits for a long step but reacts to Stop at once. */
+  const orStop = (p) => { let t; return Promise.race([p, new Promise((_, rej) => { t = setInterval(() => { try { checkStop(); } catch (e) { rej(e); } }, 300); })]).finally(() => clearInterval(t)); };
+
+  /** One whole case on the job's tab. `prefix` is shown before the status texts. Returns the report. */
+  async function autopilot(prefix) {
+    const say = (t) => setStatus((prefix || '') + t);
+    Object.assign(REPORT, { done: [], paused: [], flags: [], items: [], accepted: [], already: [] });
+    [EV, ST].forEach((o) => Object.keys(o).forEach((k) => delete o[k])); OVERRIDES.length = 0;
+    const T0 = Date.now(), took = {}; const lap = (k, t) => { took[k] = Math.round((Date.now() - t) / 1000); };
+    say('Reading the case…'); await scan(true); renderAll();
+    if (!C.requirements.length) throw new Error('This is not a case page. Open a case (ASSESS) first.');
+    if (C.level && C.level !== 'bronze') throw new Error(`This is a ${C.level} case. This extension only does Bronze.`);
+    if (isNaN(C.refLat) || isNaN(C.refLon)) throw new Error('Could not read the reference Latitude/Longitude from the Overview, so nothing was changed.');
+    const info = { name: C.unitName, zedId: C.zedId };
+    const reqOf = (code) => C.requirements.find((r) => r.code === code);
+    const isBasic = (code) => code === 'SITE' || code === 'PRODUCT';
+    const answered = (code) => (isBasic(code) ? C.basic[code === 'SITE' ? 'siteDone' : 'productDone'] : !!(reqOf(code) && reqOf(code).conformance));
+    const open = [];
+    CLAUSES.forEach((d) => { if (answered(d.code)) REPORT.already.push(d.code); else if (!isBasic(d.code) && !reqOf(d.code)) REPORT.paused.push(`${d.code}: not found on this page`); else open.push(d); });
+    const needsAi = (d) => (!d.nonNC && !d.alwaysYes) || d.code === '6.2';
+    const aiDefs = open.filter(needsAi), easy = open.filter((d) => !needsAi(d));
+
+    const submit = async (code) => {
+      checkStop();
+      const { outcome, remark } = proposal(code);
+      const r = await send(isBasic(code) ? { action: 'fillBasic', kind: code, yes: outcome === 'yes', remark, submit: true } : { action: 'fillClause', code, yes: outcome === 'yes', remark, submit: true });
+      if (r && r.ok) REPORT.done.push(`${code}: ${outcome.toUpperCase()}`); else REPORT.paused.push(`${code}: ${(r && r.error) || 'no answer from the page'}`);
+    };
+
+    // ---- lane 1, on the portal page: open the documents, then fill the clauses that need no AI, while lane 2 is still reading
+    let laneFail = null;
+    const pageLane = (async () => {
+      const t = Date.now();
+      const r = await send({ action: 'openAll', codes: open.map((d) => d.code).filter((c) => !isBasic(c)) });
+      if (!r || !r.ok) throw new Error((r && r.error) || 'the page did not answer');
+      lap('documents opened', t);
+      for (const d of easy) await submit(d.code);
+      checkStop();
+      const ex = await send({ action: 'setNotExempted' });
+      if (!ex || !ex.ok) REPORT.paused.push(`Exempted: ${(ex && ex.error) || 'not set'}`);
+    })().catch((e) => { laneFail = e; });
+
+    // ---- lane 2, in this panel: download the photos/pages and ask the AI once for the whole case
+    let all = { clauses: {}, stamps: {} }, aiError = null;
     try {
-      await scan();
-      if (!C.requirements.length) { setStatus('This is not a case page. Open a case (ASSESS) first, or use ▶▶ Run all cases on the list page.', true); return; }
-      if (isNaN(C.refLat) || isNaN(C.refLon)) { setStatus('Could not read the reference Latitude/Longitude from the Overview. Autopilot stopped - nothing was changed.', true); return; }
-      await send({ action: 'setNotExempted' });
-      // ---- gather every photo/page (fast: no OCR, small JPEGs) ----
-      Object.keys(EV).forEach((k) => delete EV[k]);
+      const want = new Set(aiDefs.map((d) => d.code)); if (want.has('6.2')) ['6.3', '7.1'].forEach((c) => want.add(c));
       const jobs = [];
-      C.photos.forEach((p) => jobs.push({ code: /product/.test(p.kind) ? 'PRODUCT' : 'SITE', url: p.src, hrefAttr: p.src, label: p.label }));
-      // documents are only needed for clauses that are really checked (the six non-NC clauses and 4.1 are always Yes)
-      const checkedCodes = new Set(CLAUSES.filter((d) => (!d.nonNC && !d.alwaysYes) || d.code === '6.2').map((d) => d.code).concat(['6.3', '7.1']));
-      C.requirements.forEach((r) => { if (checkedCodes.has(r.code)) r.evidences.forEach((e) => jobs.push({ code: evidenceCode(r.code, e.label), url: e.href, hrefAttr: e.hrefAttr, label: `${r.code} ${e.label}` })); });
-      setStatus(`Opening ${jobs.length} documents…`);
-      for (const j of jobs) await send({ action: 'markOpened', hrefAttr: j.hrefAttr });   // reveals the portal's Validate buttons
-      const got = new Array(jobs.length);
-      let next = 0, doneN = 0;
-      await Promise.all([0, 1, 2].map(async () => {
-        while (next < jobs.length) {
+      C.photos.forEach((p) => jobs.push({ code: /product/.test(p.kind) ? 'PRODUCT' : 'SITE', url: p.src, label: p.label }));
+      C.requirements.forEach((r) => r.evidences.forEach((e) => jobs.push({ code: evidenceCode(r.code, e.label), url: e.href, label: `${r.code} ${e.label}` })));
+      const mine = jobs.filter((j) => want.has(j.code)), got = new Array(mine.length);
+      let next = 0, n = 0; let t = Date.now();
+      await orStop(Promise.all([0, 1, 2, 3].map(async () => {
+        while (next < mine.length && !(job && job.stop)) {
           const i = next++;
-          try { got[i] = await fastLoad(jobs[i]); } catch (e) { got[i] = []; REPORT.flags.push(`${jobs[i].code}: could not read ${jobs[i].label} (${e.message || e})`); }
-          setStatus(`Reading documents ${++doneN}/${jobs.length}…`);
+          try { got[i] = await fastLoad(mine[i]); } catch (e) { got[i] = []; REPORT.flags.push(`${mine[i].code}: could not read ${mine[i].label} (${e.message || e})`); }
+          say(`Reading documents ${++n}/${mine.length}…`);
         }
-      }));
-      const items = got.flat();
-      items.forEach((it) => { (EV[it.code] = EV[it.code] || []).push({ label: it.label, thumb: null, big: it.b64, stamp: { ok: false } }); });
-      await scan();   // the Validate buttons are visible now
-      // ---- one AI request for the whole case ----
-      setStatus(`Checking ${items.length} photos/pages with AI (one request)…`);
-      let all = { clauses: {}, stamps: {} }, aiError = null;
-      try { all = await ZA.ai.askAll({ apiKey: S.apiKey, model: S.model, c: { unitName: C.unitName, unitAddress: C.unitAddress, today: todayISO(), refLat: C.refLat, refLon: C.refLon }, items, defs: CLAUSES, hints: ZA.learn.hints(LEARN) }); }
-      catch (e) { aiError = String(e.message || e); }
-      items.forEach((it, i) => { const sp = all.stamps[i + 1]; const e = EV[it.code].find((x) => x.big === it.b64); if (e && sp) e.stamp = plausible({ ok: true, lat: sp.lat, lon: sp.lon, date: sp.date }); });
-      for (const def of CLAUSES) {
-        const code = def.code, st = state(code), req = C.requirements.find((r) => r.code === code);
-        if (code !== 'SITE' && code !== 'PRODUCT' && (!req || !req.canValidate)) { REPORT.paused.push(`${code}: Validate button not available (already answered or documents missing)`); continue; }
-        setStatus(`Autopilot: ${code} ${def.title}…`);
-        let reason = null, aiFailed = false;
-        if (!def.nonNC && !def.alwaysYes || code === '6.2') {
-          const res = all.clauses[code];
-          if (!(EV[code] && EV[code].length) && !(code === '6.2' && ((EV['6.3'] || []).length || (EV['7.1'] || []).length))) reason = 'no documents/photos found';
-          else if (aiError) { reason = aiError; aiFailed = true; }
-          else if (!res) { reason = 'AI gave no answer for this clause'; aiFailed = true; }
-          else {
-            st.checks = res.state.checks; st.inputs = Object.assign(st.inputs, res.state.inputs); st.aiNotes = res.notes;
-            if (res.confidence === 'low') flag(code, 'lowconf', `AI confidence low - ${res.notes}`);
-          }
-          if (code === '3.2' && st.inputs.feSerial && S.url) {
-            try { const d = await sheetCall({ action: 'checkSerial', serial: st.inputs.feSerial, month: (C.submissionDateISO || todayISO()).slice(0, 7) }); st.dupe = d.duplicates.length > 0; } catch (e) { REPORT.flags.push(`${code}: serial check in sheet failed (${e.message})`); }
-          }
-          // answers the AI could not give: assume OK but flag them, so the assessor reviews them before Final Submit
-          if (!reason && S.fillUncertain !== false) {
-            const unsure = (def.checks || []).filter((k) => st.checks[k.id] === undefined);
-            unsure.forEach((k) => { st.checks[k.id] = (code === '6.2' || k.id === 'fgPackaging') ? false : true; });
-            if (unsure.length) flag(code, (code === '6.2' || unsure.some((k) => k.id === 'fgPackaging')) ? 'strict' : 'unsure', `not sure about "${unsure.map((k) => k.label).join('"; "')}" - filled as ${code === '6.2' ? 'not found' : (unsure.some((k) => k.id === 'fgPackaging') ? 'OK, except the own-packaging check which counts as NOT OK' : 'OK')}`);
-          }
-        }
-        const { p, outcome, remark } = proposal(code);
-        if (!reason && p.pending.length) reason = 'could not determine: ' + p.pending.join(', ');
-        const locNote = p.notes.find((n) => /^Location needs a look/.test(n));
-        if (!reason && locNote) { if (S.fillUncertain !== false || ZA.learn.autoAccept(LEARN, code, 'location')) flag(code, 'location', locNote); else reason = locNote; }
-        renderClause(code);
-        if (reason) { REPORT.paused.push(`${code}: ${reason}`); continue; }
-        const msg = code === 'SITE' || code === 'PRODUCT' ? { action: 'fillBasic', kind: code, yes: outcome === 'yes', remark, submit: true } : { action: 'fillClause', code, yes: outcome === 'yes', remark, submit: true };
-        const r = await send(msg);
-        if (r.ok) REPORT.done.push(`${code}: ${outcome.toUpperCase()}`); else REPORT.paused.push(`${code}: ${r.error}`);
+      })));
+      lap('documents read', t);
+      const items = got.flat().filter(Boolean);
+      items.forEach((it) => { it.ev = { label: it.label, thumb: null, big: it.b64, stamp: { ok: false } }; (EV[it.code] = EV[it.code] || []).push(it.ev); });
+      if (items.length && aiDefs.length) {
+        const text = `Checking ${items.length} photos/pages with AI…`; say(text); t = Date.now();
+        ZA.ai.onWait((sec) => say(`Google's free AI is busy, trying again in ${sec} seconds…`));
+        try { all = await orStop(ZA.ai.askAll({ apiKey: S.apiKey, model: S.model, c: { unitName: C.unitName, unitAddress: C.unitAddress, today: todayISO(), refLat: C.refLat, refLon: C.refLon }, items, defs: aiDefs, hints: ZA.learn.hints(LEARN) })); }
+        catch (e) { if (e.stopped) throw e; aiError = String(e.message || e); }
+        lap('AI check', t);
+        items.forEach((it, i) => { const sp = all.stamps[i + 1]; if (sp) it.ev.stamp = plausible({ ok: true, lat: sp.lat, lon: sp.lon, date: sp.date }); });
       }
-      await scan(); await refreshSummary();
-      const box = $('#summary');
-      const nF = REPORT.flags.length, nP = REPORT.paused.length;
-      box.replaceChildren();
-      box.prepend(h('div', { class: 'banner ' + (nP ? 'warn' : 'good') },
-        h('div', { class: 'bt' }, nP ? `Almost done - ${nP} thing${nP > 1 ? 's' : ''} need you` : (nF ? 'Done - please look at a few items' : 'All done!')),
-        h('div', { class: 'small' }, nP ? 'Scroll down to see what is left, fill those in the portal, then press Final Submit yourself.' : (nF ? 'Check the yellow items below, then press Final Submit yourself.' : 'Take a quick look at the case, then press Final Submit yourself.'))));
-      box.append(h('div', { class: 'card' }, h('h3', {}, 'Autopilot report'),
-        h('div', {}, `Submitted automatically: ${REPORT.done.length}`), h('ul', { class: 'notes' }, REPORT.done.map((x) => h('li', {}, x))),
-        REPORT.flags.length ? h('div', { class: 'small' }, 'Filled, but please REVIEW before Final Submit (tap a button so I learn your judgement):') : null,
-        h('ul', { class: 'reasons' }, REPORT.flags.map((x) => { const it = REPORT.items.find((i) => `${i.code}: ${i.text}` === x); return h('li', {}, x, it && ZA.learn.learnable(it.code, it.kind) ? learnButtons(it) : null); })),
-        REPORT.accepted.length ? h('div', { class: 'small' }, 'Accepted because of your earlier decisions (still worth a glance):') : null,
-        h('ul', { class: 'notes' }, REPORT.accepted.map((x) => h('li', {}, x))),
-        REPORT.paused.length ? h('div', { class: 'small' }, 'Not filled (could not be decided safely):') : null,
-        h('ul', { class: 'reasons' }, REPORT.paused.map((x) => h('li', {}, x)))));
-      lastReport = { done: REPORT.done.slice(), paused: REPORT.paused.slice(), flags: REPORT.flags.slice() };
-      setStatus(REPORT.paused.length ? `Autopilot finished. ${REPORT.paused.length} clause(s) not filled, ${REPORT.flags.length} to review.` : `Autopilot finished. Everything is filled. Review ${REPORT.flags.length} flagged item(s), then press Final Submit yourself.`);
-    } finally { $('#auto').disabled = false; }
+    } catch (e) { await pageLane; throw e; }
+    await pageLane;                                        // only one form can be open at a time
+    if (laneFail) throw laneFail;
+    checkStop();
+
+    // ---- fill what the AI checked
+    const tf = Date.now(); let k = 0;
+    for (const def of aiDefs) {
+      checkStop();
+      const code = def.code, st = state(code);
+      say(`Filling ${code} (${++k}/${aiDefs.length})`);
+      let reason = null;
+      const res = all.clauses[code];
+      if (!(EV[code] && EV[code].length) && !(code === '6.2' && ((EV['6.3'] || []).length || (EV['7.1'] || []).length))) reason = 'no documents/photos found';
+      else if (aiError) reason = friendly(aiError);
+      else if (!res) reason = 'AI gave no answer for this clause';
+      else {
+        st.checks = res.state.checks; st.inputs = Object.assign(st.inputs, res.state.inputs); st.aiNotes = res.notes;
+        if (res.confidence === 'low') flag(code, 'lowconf', `AI confidence low - ${res.notes}`);
+      }
+      if (code === '3.2' && st.inputs.feSerial && S.url) {
+        try { const d = await sheetCall({ action: 'checkSerial', serial: st.inputs.feSerial, month: (C.submissionDateISO || todayISO()).slice(0, 7) }); st.dupe = d.duplicates.length > 0; } catch (e) { REPORT.flags.push(`${code}: serial check in sheet failed (${e.message})`); }
+      }
+      // answers the AI could not give: assume OK but flag them, so the assessor reviews them before Final Submit
+      if (!reason && S.fillUncertain !== false) {
+        const unsure = (def.checks || []).filter((x) => st.checks[x.id] === undefined);
+        unsure.forEach((x) => { st.checks[x.id] = (code === '6.2' || x.id === 'fgPackaging') ? false : true; });
+        if (unsure.length) flag(code, (code === '6.2' || unsure.some((x) => x.id === 'fgPackaging')) ? 'strict' : 'unsure', `not sure about "${unsure.map((x) => x.label).join('"; "')}" - filled as ${code === '6.2' ? 'not found' : (unsure.some((x) => x.id === 'fgPackaging') ? 'OK, except the own-packaging check which counts as NOT OK' : 'OK')}`);
+      }
+      const { p } = proposal(code);
+      if (!reason && p.pending.length) reason = 'could not determine: ' + p.pending.join(', ');
+      const locNote = p.notes.find((x) => /^Location needs a look/.test(x));
+      if (!reason && locNote) { if (S.fillUncertain !== false || ZA.learn.autoAccept(LEARN, code, 'location')) flag(code, 'location', locNote); else reason = locNote; }
+      renderClause(code);
+      if (reason) REPORT.paused.push(`${code}: ${reason}`); else await submit(code);
+    }
+    lap('AI clauses filled', tf);
+    await scan(true); renderAll();
+    const results = (await send({ action: 'getResults' })).results, dec = ZA.finalDecision(results); lastResults = results;
+    took.total = Math.round((Date.now() - T0) / 1000);
+    return Object.assign(info, JSON.parse(JSON.stringify(REPORT)), { nc: dec.ncCodes, final: results.every((r) => r.conformance) ? ZA.REMARKS.FINAL[dec.kind] : '', took });
   }
 
-  // ------------------------------------------------------------------ run all cases
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  async function gotoAndWait(url) {
-    const id = tabId || (await activeTab());
-    await chrome.tabs.update(id, { url });
-    for (let i = 0; i < 60; i++) { await sleep(500); const t = await chrome.tabs.get(id); if (t.status === 'complete') break; }
-    for (let i = 0; i < 30; i++) { await sleep(500); try { const r = await chrome.tabs.sendMessage(id, { action: 'ping' }); if (r && r.ok) return; } catch (e) { /* content script not ready */ } }
-    throw new Error('page did not load');
+  /** The report card of one case. */
+  function reportCard(r, folded) {
+    const list = (cls, title, arr, more) => (arr.length ? [h('div', { class: 'small' }, title), h('ul', { class: cls }, arr.map((x) => h('li', {}, x, more ? more(x) : null)))] : []);
+    const nP = r.paused.length, nF = r.flags.length;
+    const body = [
+      ...list('reasons', 'Left for you:', r.paused),
+      ...list('reasons', 'Filled, but please REVIEW before Final Submit (tap a button so I learn your judgement):', r.flags, (x) => { const it = r.items.find((i) => `${i.code}: ${i.text}` === x); return it && ZA.learn.learnable(it.code, it.kind) ? learnButtons(it) : null; }),
+      ...list('notes', 'Accepted because of your earlier decisions (still worth a glance):', r.accepted),
+      r.final ? h('div', {}, h('div', { class: 'small' }, 'Final remark:'), h('p', { class: 'small' }, r.final), h('button', { onclick: (e) => { const b = e.currentTarget; navigator.clipboard.writeText(r.final).then(() => { b.textContent = 'Copied'; }); } }, 'Copy final remark')) : null,
+      h('details', {}, h('summary', {}, `Details: ${r.done.length} filled, ${r.nc.length} NC`), h('ul', { class: 'notes' }, r.done.map((x) => h('li', {}, x)), r.already.length ? h('li', {}, 'Already answered before: ' + r.already.join(', ')) : null),
+        h('p', { class: 'small' }, 'Time: ' + Object.entries(r.took).map(([a, b]) => `${a} ${b}s`).join(', '))),
+    ];
+    const title = `${r.name} (${r.zedId})`, sub = `${nP ? nP + ' left for you, ' : ''}${nF ? nF + ' to review, ' : ''}${r.nc.length ? 'NC: ' + r.nc.join(', ') : 'no NC'}`;
+    return folded ? h('details', { class: 'card' }, h('summary', {}, title, h('div', { class: 'small' }, sub)), body) : h('div', { class: 'card' }, h('h3', {}, title), h('div', { class: 'small' }, sub), body);
   }
-  async function runAll() {
+  const banner = (warn, title, text) => h('div', { class: 'banner ' + (warn ? 'warn' : 'good') }, h('div', { class: 'bt' }, title), h('div', { class: 'small' }, text));
+
+  async function runOne() {
     if (!S.apiKey) { setStatus('Please finish the set-up first (paste your AI key).', true); return openSettings(); }
-    $('#batch').disabled = true;
-    const lines = [];
-    try {
-      const tab = await chrome.tabs.get(await activeTab());
-      const listUrl = tab.url.split('?')[0].replace(/DaDetails.*/, 'DaVerification');
-      let list = await send({ action: 'getList' });
-      if (!list || !list.ok || !list.items.length) { await gotoAndWait(listUrl); list = await send({ action: 'getList' }); }
-      const items = (list && list.items) || [];
-      const todo = items.filter((x) => x.canAssess);
-      items.filter((x) => !x.canAssess).forEach((x) => lines.push(`${x.zedId} ${x.name}: not accepted yet - Accept it (after the sheet row), then run again`));
-      if (!todo.length) setStatus('No accepted cases to assess on this page.', true);
-      for (let n = 0; n < todo.length; n++) {
-        const it = todo[n];
-        setStatus(`Case ${n + 1}/${todo.length}: ${it.zedId} ${it.name}…`);
-        try {
-          await gotoAndWait(it.href);
-          Object.keys(EV).forEach((k) => delete EV[k]); Object.keys(ST).forEach((k) => delete ST[k]); OVERRIDES.length = 0; lastReport = null;
-          for (let i = 0; i < 20; i++) { C = await send({ action: 'getCase' }); if (C && C.requirements && C.requirements.length) break; await sleep(500); }
-          await autopilot();
-          const r = lastReport || { done: [], paused: ['did not finish'] };
-          lines.push(`${it.zedId} ${it.name}: ${r.done.length} clauses submitted, ${r.paused.length} left for you` + (r.paused.length ? ' (' + r.paused.map((x) => x.split(':')[0]).join(', ') + ')' : ' - ready for Final Submit'));
-        } catch (e) { lines.push(`${it.zedId} ${it.name}: stopped - ${e.message || e}`); }
-        $('#summary').hidden = false;
+    const box = $('#summary'); box.replaceChildren(); box.hidden = true;
+    let r;
+    try { r = await autopilot(''); }
+    catch (e) { if (REPORT.done.length) { box.hidden = false; box.replaceChildren(h('div', { class: 'card' }, h('h3', {}, 'Stopped'), h('div', { class: 'small' }, 'Filled before it stopped: ' + REPORT.done.join(', ')))); } throw e; }
+    const nP = r.paused.length, nF = r.flags.length; box.hidden = false;
+    box.replaceChildren(banner(nP, nP ? `Almost done - ${nP} thing${nP > 1 ? 's' : ''} need you` : (nF ? 'Done - please look at a few items' : 'All done!'), nP ? 'Fill what is left in the portal, then press Final Submit yourself.' : (nF ? 'Check the yellow items below, then press Final Submit yourself.' : 'Take a quick look at the case, then press Final Submit yourself.')), reportCard(r));
+    setStatus(`Finished ${r.name} in ${r.took.total} seconds.`);
+  }
+
+  // ------------------------------------------------------------------ several cases
+  /** Opens a page in the job's tab and waits until `ready` says it is really there. */
+  async function goTo(url, ready) {
+    await chrome.tabs.update(job.tabId, { url });
+    const end = Date.now() + 60000;
+    while (Date.now() < end) {
+      checkStop(); await sleep(200);
+      let v = null; try { v = await ready(); } catch (e) { if (/closed/.test(e.message)) throw e; }
+      if (v) return v;
+    }
+    throw new Error('the page did not load');
+  }
+  const caseReady = (zedId) => { let last = ''; return async () => {
+    const c = await send({ action: 'getCase' });
+    const sig = c && c.ok && c.zedId === zedId && c.requirements.length ? [c.requirements.length, c.photos.length, c.refLat, c.requirements.reduce((n, r) => n + r.evidences.length, 0)].join() : '';
+    const same = sig && sig === last; last = sig; return same;       // read twice the same: the page has finished drawing
+  }; };
+  async function runMany(items) {
+    if (!S.apiKey) { setStatus('Please finish the set-up first (paste your AI key).', true); return openSettings(); }
+    const listUrl = (await chrome.tabs.get(job.tabId)).url, box = $('#summary'); box.hidden = false; box.replaceChildren();
+    let bad = 0, n = 0;
+    for (const it of items) {
+      const prefix = `Case ${++n} of ${items.length}, ${it.name}: `;
+      if (job.stop) { bad++; box.append(h('div', { class: 'card' }, h('h3', {}, `${it.name} (${it.zedId})`), h('div', { class: 'small' }, 'Not started, you pressed Stop.'))); continue; }
+      try {
+        setStatus(prefix + 'opening'); await goTo(it.href, caseReady(it.zedId));
+        const r = await autopilot(prefix); if (r.paused.length) bad++;
+        box.append(reportCard(r, true)); TICKED.delete(it.zedId);
+      } catch (e) {
+        bad++; box.append(h('div', { class: 'card' }, h('h3', {}, `${it.name} (${it.zedId})`), h('ul', { class: 'reasons' }, h('li', {}, friendly(e.message || e))), C && C.zedId === it.zedId && REPORT.done.length ? h('div', { class: 'small' }, 'Filled before it stopped: ' + REPORT.done.join(', ')) : null));
+        if (/closed/.test(e.message)) job.stop = true;
       }
-      await gotoAndWait(listUrl);
-      const box = $('#summary'); box.hidden = false;
-      box.replaceChildren(h('div', { class: 'card' }, h('h3', {}, 'All cases report'), h('ul', { class: 'notes' }, lines.map((x) => h('li', {}, x))),
-        h('p', { class: 'small' }, 'Nothing was Final-Submitted. Open each case marked "ready for Final Submit", check it and press Final Submit yourself.')));
-      setStatus('Run finished. See the report below.');
-    } finally { $('#batch').disabled = false; }
+    }
+    const stopped = job.stop; job.stop = false;
+    await goTo(listUrl, async () => { const l = await send({ action: 'getList' }); return l && l.ok && l.items.length; }).catch(() => {});
+    box.prepend(banner(bad, stopped ? 'Stopped' : bad ? 'Finished - some cases need you' : 'All done!', 'Open each case, look it over and press Final Submit yourself.'));
+    setStatus(stopped ? 'Stopped.' : `Finished ${items.length} case${items.length > 1 ? 's' : ''}.`);
   }
 
   async function run(fn) { try { await fn(); } catch (e) { setStatus(e.message || String(e), true); } }
-  $('#batch')?.addEventListener('click', () => run(runAll));
-  $('#auto')?.addEventListener('click', () => run(autopilot));
+  $('#batch')?.addEventListener('click', () => { const items = LIST.filter((x) => TICKED.has(x.zedId)); if (items.length) run(() => startJob(() => runMany(items))); });
+  $('#auto')?.addEventListener('click', () => run(() => startJob(runOne)));
+  $('#stop')?.addEventListener('click', () => { if (job) { job.stop = true; setStatus('Stopping…'); } });
+  $('#showTab')?.addEventListener('click', () => { if (job) { chrome.tabs.update(job.tabId, { active: true }); chrome.windows.update(job.windowId, { focused: true }); } });
+  // the manual buttons would disturb a run in progress
+  ['#scan', '#evidence'].forEach((b) => $(b)?.addEventListener('click', (e) => { if (job) { e.stopImmediatePropagation(); setStatus('Please wait until the current work is finished, or press Stop.'); } }, true));
   $('#scan')?.addEventListener('click', () => run(scan));
   $('#evidence')?.addEventListener('click', () => run(readEvidence));
   try { $('#ver').textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) { /* ignore */ }
   // ------------------------------------------------------------------ simple mode: setup + the right big button
+  let LIST = [], uiSeq = 0; const TICKED = new Set();
+  function renderPick() {
+    const all = LIST.length > 0 && LIST.every((x) => TICKED.has(x.zedId));
+    const line = (label, checked, on, cls) => { const i = h('input', { type: 'checkbox', onchange: (e) => { on(e.target.checked); renderPick(); } }); i.checked = checked; return h('label', { class: 'line ' + (cls || '') }, i, h('span', {}, label)); };
+    $('#cases').replaceChildren(...(LIST.length > 1 ? [line('Select all', all, (v) => LIST.forEach((x) => (v ? TICKED.add(x.zedId) : TICKED.delete(x.zedId))), 'all')] : []),
+      ...LIST.map((x) => line(`${x.name} (${x.zedId})`, TICKED.has(x.zedId), (v) => (v ? TICKED.add(x.zedId) : TICKED.delete(x.zedId)))));
+    const n = LIST.filter((x) => TICKED.has(x.zedId)).length;
+    $('#batch').disabled = !n; $('#batch').textContent = n ? `▶ Check ${n} case${n > 1 ? 's' : ''}` : 'Tick the cases you want';
+  }
   async function refreshUi() {
-    const ready = !!S.apiKey;
+    const my = ++uiSeq, ready = !!S.apiKey;
     $('#setup').hidden = ready; $('#mainUi').hidden = !ready;
     if (!ready) return;
-    let path = '', onPortal = false;
-    try { const tabs = await chrome.tabs.query({ url: 'https://loginzed.msme.gov.in/*' }); const t = tabs.find((x) => x.active) || tabs[0]; onPortal = !!t; path = t ? new URL(t.url).pathname : ''; } catch (e) { /* no tab */ }
-    const isList = /DaVerification/i.test(path), isCase = /DaDetails/i.test(path);
-    $('#batch').hidden = !isList; $('#auto').hidden = !isCase;
-    $('#openPortal').hidden = onPortal; $('#goList').hidden = !onPortal || isList || isCase;
-    $('#modeHint').textContent = isList ? 'Step 1: Accept your cases (they must show ASSESS). Step 2: press the big button.'
-      : isCase ? 'Press the big button. The extension does the rest.'
-      : onPortal ? 'Sign in on the portal if needed, then press the button below.' : 'First open the assessor portal and sign in.';
+    $('#running').hidden = !job;
+    ['#batch', '#auto', '#openPortal', '#goList', '#cases', '#modeHint'].forEach((x) => { if (job) $(x).hidden = true; });
+    if (job) return;
+    const t = await frontTab().catch(() => null), url = t ? t.url : '';
+    const isList = /DaVerification/i.test(url), isCase = /DaDetails/i.test(url);
+    let list = null;
+    if (isList) for (let i = 0; i < 10; i++) { try { list = await chrome.tabs.sendMessage(t.id, { action: 'getList' }); } catch (e) { /* still loading */ } if (list && list.items && list.items.length) break; await sleep(400); if (my !== uiSeq) return; }
+    if (my !== uiSeq || job) return;
+    const items = (list && list.items) || []; LIST = items.filter((x) => x.canAssess && !/silver|gold/i.test(x.level || ''));
+    const wait = items.filter((x) => !x.canAssess).length;
+    $('#modeHint').hidden = false; $('#cases').hidden = $('#batch').hidden = !(isList && LIST.length); $('#auto').hidden = !isCase;
+    $('#openPortal').hidden = !!t; $('#goList').hidden = !t || isCase || (isList && LIST.length > 0);
+    $('#goList').textContent = isList ? 'Look again' : 'Go to my case list';
+    if (isList) renderPick();
+    $('#modeHint').textContent = isList ? (LIST.length ? `Tick the cases you want me to do.${wait ? ` ${wait} more must be accepted first.` : ''}` : 'No accepted Bronze cases on this page. Accept a case first, so it shows ASSESS.')
+      : isCase ? 'Press the big button. You can use other tabs while it works.'
+      : t ? 'Sign in on the portal if needed, then press the button below.' : 'Open the assessor portal and sign in, or switch to its tab.';
   }
   // ---- update check: looks at the newest GitHub release; tells the user how to update (never installs anything by itself)
   const REPO = 'luviiiii/ZedAssistBySUGAR';
@@ -520,8 +612,8 @@
   }
   $('#getKey')?.addEventListener('click', () => chrome.tabs.create({ url: 'https://aistudio.google.com/apikey' }));
   $('#pasteKey')?.addEventListener('click', async () => { try { const t = (await navigator.clipboard.readText()).trim(); if (t) $('#wKey').value = t; else setStatus('Nothing copied yet. Copy the key first.', true); } catch (e) { setStatus('Could not read the clipboard - paste the key into the box with Ctrl+V.', true); } });
-  $('#openPortal')?.addEventListener('click', () => chrome.tabs.create({ url: 'https://loginzed.msme.gov.in/' }));
-  $('#goList')?.addEventListener('click', async () => { const t = (await chrome.tabs.query({ url: 'https://loginzed.msme.gov.in/*' })).find((x) => x.active) || (await chrome.tabs.query({ url: 'https://loginzed.msme.gov.in/*' }))[0]; if (t) chrome.tabs.update(t.id, { url: 'https://loginzed.msme.gov.in/Assessment/DaVerification', active: true }); });
+  $('#openPortal')?.addEventListener('click', async () => { const t = (await chrome.tabs.query({ url: HOST + '/*' }))[0]; if (t) { chrome.tabs.update(t.id, { active: true }); chrome.windows.update(t.windowId, { focused: true }); } else chrome.tabs.create({ url: HOST + '/' }); });
+  $('#goList')?.addEventListener('click', async () => { const t = await frontTab(); if (t) chrome.tabs.update(t.id, { url: HOST + '/Assessment/DaVerification' }); });
   $('#wSave').addEventListener('click', () => run(async () => {
     const key = $('#wKey').value.trim(), name = $('#wName').value.trim();
     if (!key) throw new Error('Please paste your key first (step 2).');

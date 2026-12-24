@@ -18,28 +18,24 @@
     // newest plain flash first, then flash-lite, then the rest
     return (modelCache[apiKey] = ok.map((m) => m.name.replace(/^models\//, '')).sort((a, b) => (/lite/.test(b) - /lite/.test(a)) || (/preview/.test(a) - /preview/.test(b)) || ver(b) - ver(a)));
   }
-  // The free tier allows only a few requests per minute: keep a gap between calls and retry politely when told to wait.
-  let lastCall = 0, ai503Wait = 0;
-  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  // The free tier allows only a few requests per minute per model: keep a gap between calls to the same model.
+  const lastCall = {}, dead = new Set(); let waits = [8000, 20000], tellWait = null;
+  const plainSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const sleepMs = (ms) => (typeof document !== 'undefined' && document.hidden && ms <= 25000 ? chrome.runtime.sendMessage({ zaSleep: ms }).catch(() => plainSleep(ms)) : plainSleep(ms));
   async function geminiOnce(apiKey, model, images, prompt, maxTokens, temperature, schema) {
-    for (let attempt = 0; ; attempt++) {
-      const wait = lastCall + 3000 - Date.now();
-      if (wait > 0) await sleepMs(wait);
-      lastCall = Date.now();
-      try { return await geminiRaw(apiKey, model, images, prompt, maxTokens, temperature, schema); }
-      catch (e) {
-        if (e.quota && !e.noFree && attempt < 2) { await sleepMs(20000 + attempt * 20000); continue; }
-        if (e.status >= 500 && attempt < 3) { await sleepMs((ai503Wait || 5000) * (attempt + 1)); continue; }   // "high demand" (503): usually passes within seconds
-        throw e;
-      }
-    }
+    const wait = (lastCall[model] || 0) + 3000 - Date.now();
+    if (wait > 0) await sleepMs(wait);
+    lastCall[model] = Date.now();
+    return geminiRaw(apiKey, model, images, prompt, maxTokens, temperature, schema);
   }
   async function geminiRaw(apiKey, model, images, prompt, maxTokens, temperature, schema) {
     const parts = images.map((b64) => ({ inline_data: { mime_type: 'image/jpeg', data: b64 } }));
     parts.push({ text: prompt });
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
-    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify({ contents: [{ parts }], generationConfig: Object.assign({ responseMimeType: 'application/json', temperature: temperature || 0, maxOutputTokens: maxTokens }, schema ? { responseSchema: schema } : {}) }) });
+    let res;
+    try { res = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(100000), headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({ contents: [{ parts }], generationConfig: Object.assign({ responseMimeType: 'application/json', temperature: temperature || 0, maxOutputTokens: maxTokens }, schema ? { responseSchema: schema } : {}) }) }); }
+    catch (e) { if (e.name !== 'TimeoutError') throw e; const t = new Error('AI request failed: HTTP 504 no answer from ' + model); t.status = 504; throw t; }
     if (res.status === 429) {
       const body = (await res.text()).replace(/\s+/g, ' ');
       const e = new Error('Free quota reached on ' + model + ' (HTTP 429): ' + body.slice(0, 160));
@@ -58,11 +54,15 @@
       const order = [resolved, wanted, ...cands].filter((m, i, arr) => m && arr.indexOf(m) === i);
       if (!order.length) throw new Error('No Gemini model is available for this key. Check the key at aistudio.google.com/apikey');
       let last;
-      for (const m of order.slice(0, 5)) {
-        try { const t = await geminiOnce(apiKey, m, images, prompt, maxTokens, temperature, schema); resolved = m; return t; }
-        catch (e) { last = e; if (!(e.quota || e.status === 404 || e.status === 400 || e.status >= 500)) throw e; }   // this model is not usable for free: try the next one
+      for (let round = 0; ; round++) {                     // a busy model is not waited for: try the next one, and only wait when all are busy
+        for (const m of order.filter((x) => !dead.has(x)).slice(0, 5)) {
+          try { const t = await geminiOnce(apiKey, m, images, prompt, maxTokens, temperature, schema); resolved = m; return t; }
+          catch (e) { last = e; if (!(e.quota || e.status === 404 || e.status === 400 || e.status >= 500)) throw e; if (e.noFree || e.status === 404) dead.add(m); }
+        }
+        if (round >= waits.length || !(last && (last.quota || last.status >= 500)) || !order.some((x) => !dead.has(x))) throw last || new Error('No Gemini model is available for this key.');
+        if (tellWait) tellWait(Math.round(waits[round] / 1000));
+        await sleepMs(waits[round]);
       }
-      throw last;
     }
     const content = images.map((b64) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } }));
     content.push({ type: 'text', text: prompt });
@@ -215,5 +215,5 @@
     return m[0];
   }
 
-  (typeof self !== 'undefined' ? self : this).ZA = Object.assign((typeof self !== 'undefined' ? self : this).ZA || {}, { ai: { ask, askAll, readStamp, test, _convert: convert, _flat: flatAnswers, _setWaits: (w) => { ai503Wait = w; } } });
+  (typeof self !== 'undefined' ? self : this).ZA = Object.assign((typeof self !== 'undefined' ? self : this).ZA || {}, { ai: { ask, askAll, readStamp, test, _convert: convert, _flat: flatAnswers, onWait: (f) => { tellWait = f; }, _setWaits: (w) => { waits = w; } } });
 })();
